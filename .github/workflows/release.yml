@@ -1,0 +1,143 @@
+name: Release
+# Polls the private project for a higher version, builds it and publishes a signed release.
+# The project build runs in its own job and never sees SIGNING_KEY.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+concurrency:
+  group: release
+permissions: {}
+env:
+  SOURCE: unitumteam/Unitum-Team
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || vars.AUTO_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: develop
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+          path: src
+          sparse-checkout: |
+            launcher/manifest.json
+            launcher/update-public.xml
+          sparse-checkout-cone-mode: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha=$(git -C src rev-parse HEAD)
+          version=$(sed '1s/^\xEF\xBB\xBF//' src/launcher/manifest.json | jq -r .version)
+          [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo '::error::Invalid version'; exit 1; }
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          latest=${latest#v}
+          if [[ $version == "$latest" || $(printf '%s\n' "$version" "$latest" | sort -V | tail -1) != "$version" ]]; then
+            echo "Nothing to do: project v$version, published v$latest"; exit 0
+          fi
+          if [[ $GITHUB_EVENT_NAME == schedule ]] && gh api "repos/$GH_REPO/git/ref/tags/failed-$sha" >/dev/null 2>&1; then
+            echo "v$version already failed for this commit"; exit 0
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cmp trusted/trust/update-public.xml src/launcher/update-public.xml || { echo '::error::The launcher contains a different public key'; exit 1; }
+      - name: Keep the schedule active
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable"
+  build:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - shell: powershell
+        env:
+          GAME_HOST: ${{ vars.GAME_HOST }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$env:GAME_HOST.StartsWith('25.') -or ([ipaddress]$env:GAME_HOST).ToString() -ne $env:GAME_HOST) { throw 'Invalid GAME_HOST' }
+          $out = (New-Item -ItemType Directory "$PWD\build\release").FullName
+          Set-Content "$out\hamachi.txt" $env:GAME_HOST -Encoding ASCII
+          & .\launcher\build.bat hamachi $out
+          if ($LASTEXITCODE) { throw 'Launcher compilation failed' }
+          & .\New-Installer.ps1 -Build $out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer
+          path: build/release/Unitum-Beta-Setup.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: installer
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          size=$(stat -c %s Unitum-Beta-Setup.exe)
+          (( size <= 256 * 1024 * 1024 ))
+          sha=$(sha256sum Unitum-Beta-Setup.exe | cut -d' ' -f1)
+          printf '{"product":"unitum-beta-setup-v1","version":"%s","size":%s,"sha256":"%s"}' "$VERSION" "$size" "$sha" > payload
+          openssl dgst -sha256 -sign <(printf '%s\n' "$SIGNING_KEY") -out signature payload
+          openssl dgst -sha256 -verify trust/public.pem -signature signature payload
+          printf '{"payload":"%s","signature":"%s"}' "$(base64 -w0 payload)" "$(base64 -w0 signature)" > unitum-beta.json
+      - name: Release
+        env:
+          AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" --draft --title "Unitum Beta v$VERSION" --notes "Unitum Beta v$VERSION" Unitum-Beta-Setup.exe unitum-beta.json
+          if [[ $AUTO_PUBLISH == true ]]; then
+            gh release edit "v$VERSION" --draft=false --latest
+          fi
+  failed:
+    needs: [check, build, publish]
+    if: failure() && needs.check.outputs.sha != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/failed-${{ needs.check.outputs.sha }}" -f "sha=$GITHUB_SHA" || true
