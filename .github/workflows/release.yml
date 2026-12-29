@@ -77,13 +77,13 @@ jobs:
           persist-credentials: false
       - shell: powershell
         env:
-          GAME_HOST: ${{ vars.GAME_HOST }}
+          GAME_SERVER: ${{ vars.GAME_SERVER }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (!$env:GAME_HOST.StartsWith('25.') -or ([ipaddress]$env:GAME_HOST).ToString() -ne $env:GAME_HOST) { throw 'Invalid GAME_HOST' }
+          if ($env:GAME_SERVER -notmatch '^([0-9]{1,3}[.]){3}[0-9]{1,3}:[0-9]{1,5}$') { throw 'Set the GAME_SERVER variable to ip:port first' }
           $out = (New-Item -ItemType Directory "$PWD\build\release").FullName
-          Set-Content "$out\hamachi.txt" $env:GAME_HOST -Encoding ASCII
-          & .\launcher\build.bat hamachi $out
+          Set-Content "$out\server.txt" $env:GAME_SERVER -Encoding ASCII
+          & .\launcher\build.bat beta $out
           if ($LASTEXITCODE) { throw 'Launcher compilation failed' }
           & .\New-Installer.ps1 -Build $out
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
